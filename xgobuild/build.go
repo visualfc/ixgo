@@ -21,13 +21,16 @@ import (
 	"fmt"
 	goast "go/ast"
 	"go/types"
+	"maps"
 	"os"
+	"slices"
 
 	"github.com/goplus/gogen"
 	"github.com/goplus/ixgo"
 	"github.com/goplus/ixgo/internal/typesutil"
 	"github.com/goplus/mod/modfile"
 	"github.com/goplus/xgo/ast"
+	"github.com/goplus/xgo/ast/mod"
 	"github.com/goplus/xgo/cl"
 	"github.com/goplus/xgo/parser"
 	"github.com/goplus/xgo/token"
@@ -43,13 +46,13 @@ const (
 	// for package imports instead of creating a dynamic ixgo.Importer.
 	// This mode is useful for scenarios where all packages are pre-loaded
 	// or when dynamic importing is not needed.
-	StaticLoad = ixgo.LastMode * 2
+	StaticLoad = ixgo.LastMode << 1
 	// NormalizeExport is a mode flag that normalizes package patch exports.
 	// When NormalizeExport is set, objects from package patches are re-exported
 	// with the base package as their owner, rather than the patch package.
 	// This allows patch symbols to appear as if they belong to the original package
 	// (e.g., gsh.Point instead of gsh@patch.Point), providing a cleaner API.
-	NormalizeExport = ixgo.LastMode * 4
+	NormalizeExport = ixgo.LastMode << 2
 )
 
 var (
@@ -196,8 +199,11 @@ type Context struct {
 	// [RegisterClassFileType].
 	LookupClass func(ext string) (*Project, bool)
 
-	pkgs      map[string]*types.Package
-	resetPkgs []func()
+	pkgs       map[string]*types.Package // explicit imports
+	exportPkgs map[string]*types.Package // shared by export readers, including incomplete packages
+	resetPkgs  []func()
+
+	lookupPaths map[string]bool // nil for standalone Import calls
 }
 
 // ClassInfo describes a file according to the package-level class registrations.
@@ -289,13 +295,81 @@ func (c *Context) importPath(path string) (pkg *types.Package, err error) {
 	return
 }
 
+// seedExport reports whether the export reader has a shared package for path.
+func (c *Context) seedExport(path string) bool {
+	if c.exportPkgs[path] != nil {
+		return true
+	}
+	dep, err := c.resolveExportDependency(path)
+	if err != nil || dep == nil || !dep.Complete() {
+		return false
+	}
+	c.exportPkgs[path] = dep
+	return true
+}
+
+// resolveExportDependency chooses how to load a dependency referenced by export data.
+// A nil package and nil error defer resolution to the export reader, which can create a stub.
+func (c *Context) resolveExportDependency(path string) (*types.Package, error) {
+	dep, registered := ixgo.LookupPackage(path)
+	hasExport := registered && dep.Import != nil
+	if c.lookupPaths != nil && !c.lookupPaths[path] {
+		if hasExport {
+			return nil, nil
+		}
+		return c.Loader.Import(path)
+	}
+	if hasExport {
+		// The registered reader can fail or return an incomplete package.
+		// Use Import so signatures bind to the actual package, including a fallback.
+		return c.Import(path)
+	}
+	return c.importPath(path)
+}
+
+func (c *Context) importTypes(p *ixgo.Package) (*types.Package, error) {
+	if c.exportPkgs == nil {
+		c.exportPkgs = make(map[string]*types.Package)
+	}
+	maps.Copy(c.exportPkgs, c.pkgs)
+
+	// Use the export data to discover dependencies. Loading all of p.Deps
+	// could trigger source lookups for imports used only in function bodies.
+	imports := make(map[string]*types.Package, len(c.exportPkgs))
+	for path, pkg := range c.exportPkgs {
+		if pkg.Complete() {
+			imports[path] = pkg
+		}
+	}
+	pkg, err := p.Import(c.FileSet, imports)
+	if err != nil || pkg == nil || !pkg.Complete() {
+		return pkg, err
+	}
+	// Replacing a package after decoding cannot rebind named types in
+	// signatures. Decode again to reuse an existing stub or a dependency
+	// resolved after the first read.
+	retry := c.exportPkgs[p.Path] != nil
+	for _, dep := range pkg.Imports() {
+		if !dep.Complete() && c.seedExport(dep.Path()) {
+			retry = true
+		}
+	}
+	if retry {
+		return p.Import(c.FileSet, c.exportPkgs)
+	}
+	maps.Copy(c.exportPkgs, imports)
+	return pkg, nil
+}
+
+// Import returns a complete package for path. Partial dependencies from
+// export data do not satisfy an explicit import or bypass its patches.
 func (c *Context) Import(path string) (*types.Package, error) {
-	if pkg, ok := c.pkgs[path]; ok {
+	if pkg := c.pkgs[path]; pkg != nil && pkg.Complete() {
 		return pkg, nil
 	}
 	// import types and skip patch
 	if p, ok := ixgo.LookupPackage(path); ok && p.Import != nil {
-		if pkg, err := p.Import(c.FileSet, c.pkgs); err == nil {
+		if pkg, err := c.importTypes(p); err == nil && pkg != nil && pkg.Complete() {
 			c.pkgs[path] = pkg
 			return pkg, nil
 		}
@@ -304,6 +378,10 @@ func (c *Context) Import(path string) (*types.Package, error) {
 	if err != nil {
 		return pkg, err
 	}
+	if pkg == nil || !pkg.Complete() {
+		return nil, fmt.Errorf("incomplete import of %q", path)
+	}
+	c.reopenExports(path)
 	c.pkgs[path] = pkg
 	if sp := c.Context.SourcePackage(path + "@patch"); sp != nil {
 		sp.Importer = c
@@ -439,19 +517,153 @@ func (c *Context) ParseFiles(files []string) (*Package, error) {
 	return c.LoadPackages(pkgs)
 }
 
-func (c *Context) LoadPackages(apkgs map[string]*ast.Package) (*Package, error) {
-	if c.Context.Mode&NormalizeExport != 0 {
-		defer c.rewindPkgs()
+// loadContext stages cache updates and records the build's explicit imports.
+// Resolution uses this set to avoid speculative host lookups that could report errors.
+func (c *Context) loadContext(apkgs map[string]*ast.Package) Context {
+	local := *c
+	local.lookupPaths = make(map[string]bool)
+	deps := mod.Deps{HandlePkg: func(path string) { local.lookupPaths[path] = true }}
+	for _, pkg := range apkgs {
+		deps.Load(pkg, true)
 	}
+	local.pkgs = maps.Clone(c.pkgs)
+	local.exportPkgs = maps.Clone(c.exportPkgs)
+	local.resetPkgs = nil
+	return local
+}
+
+func (c *Context) LoadPackages(apkgs map[string]*ast.Package) (*Package, error) {
+	local := c.loadContext(apkgs)
+	defer c.rewindPkgs() // patches installed by standalone imports
+	defer local.rewindPkgs()
+
+	// Resolve previously shared stubs before handing out any cached package
+	// that refers to them. This also applies when only the static loader is used.
+	for path := range local.lookupPaths {
+		if stub := local.exportPkgs[path]; stub != nil && !stub.Complete() {
+			if _, err := local.Import(path); err != nil {
+				return nil, fmt.Errorf("import %q: %w", path, err)
+			}
+		}
+	}
+
 	var pkgs []*gogen.Package
 	for _, apkg := range apkgs {
-		pkg, err := c.loadPackage(apkg)
+		pkg, err := local.loadPackage(apkg)
 		if err != nil {
 			return nil, err
 		}
 		pkgs = append(pkgs, pkg)
 	}
+	c.pkgs, c.exportPkgs = local.pkgs, local.exportPkgs
 	return &Package{c.FileSet, pkgs}, nil
+}
+
+// A registered export reader may have already bound signatures to an
+// incomplete dependency. Before using its source, reopen just those exports.
+// The reader fills in missing declarations and reuses predeclared types.
+func (c *Context) reopenExports(path string) {
+	stub := c.exportPkgs[path]
+	if stub == nil || stub.Complete() {
+		return
+	}
+	delete(c.exportPkgs, path)
+	for owner, pkg := range c.exportPkgs {
+		// Only the root of a decoded export gets an Imports list. Intermediate
+		// stubs may already contain declarations that refer to the old package.
+		affected := slices.Contains(pkg.Imports(), stub)
+		if pkg.Complete() && !affected {
+			continue
+		}
+		partial := types.NewPackage(pkg.Path(), pkg.Name())
+		for _, id := range pkg.Scope().Names() {
+			obj, ok := pkg.Scope().Lookup(id).(*types.TypeName)
+			if !ok {
+				continue
+			}
+			if usesPackage(obj.Type(), path, make(map[types.Type]bool)) {
+				affected = true
+			} else if !obj.IsAlias() {
+				partial.Scope().Insert(obj)
+			}
+		}
+		if affected {
+			delete(c.pkgs, owner)
+			c.exportPkgs[owner] = partial
+		}
+	}
+}
+
+// A named type can reference a stub through its fields, methods or constraints.
+func usesPackage(t types.Type, path string, seen map[types.Type]bool) bool {
+	if seen[t] {
+		return false
+	}
+	seen[t] = true
+	uses := func(t types.Type) bool { return usesPackage(t, path, seen) }
+	switch t := types.Unalias(t).(type) {
+	case *types.Named:
+		if p := t.Obj().Pkg(); p != nil && p.Path() == path {
+			return true
+		}
+		for arg := range t.TypeArgs().Types() {
+			if uses(arg) {
+				return true
+			}
+		}
+		if t != t.Origin() {
+			return uses(t.Origin())
+		}
+		for param := range t.TypeParams().TypeParams() {
+			if uses(param) {
+				return true
+			}
+		}
+		for method := range t.Methods() {
+			if uses(method.Type()) {
+				return true
+			}
+		}
+		return uses(t.Underlying())
+	case *types.TypeParam:
+		return uses(t.Constraint())
+	case *types.Map:
+		return uses(t.Key()) || uses(t.Elem())
+	case interface{ Elem() types.Type }:
+		return uses(t.Elem())
+	case *types.Struct:
+		for field := range t.Fields() {
+			if uses(field.Type()) {
+				return true
+			}
+		}
+	case *types.Signature:
+		return uses(t.Params()) || uses(t.Results())
+	case *types.Tuple:
+		for v := range t.Variables() {
+			if uses(v.Type()) {
+				return true
+			}
+		}
+	case *types.Interface:
+		for m := range t.ExplicitMethods() {
+			if uses(m.Type()) {
+				return true
+			}
+		}
+		for e := range t.EmbeddedTypes() {
+			if uses(e) {
+				return true
+			}
+		}
+	case *types.Union:
+		for term := range t.Terms() {
+			if uses(term.Type()) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (c *Context) loadPackage(apkg *ast.Package) (*gogen.Package, error) {

@@ -19,7 +19,6 @@ package ixgo
 import (
 	"bytes"
 	"context"
-	"flag"
 	"fmt"
 	"go/ast"
 	"go/build"
@@ -42,6 +41,7 @@ import (
 	"github.com/goplus/ixgo/internal/unsaferewrite"
 	"github.com/goplus/ixgo/load"
 	"github.com/goplus/ixgo/load/list"
+	"github.com/goplus/ixgo/reg"
 	"github.com/goplus/reflectx"
 	"golang.org/x/tools/go/ssa"
 )
@@ -54,28 +54,28 @@ type Mode uint
 const bytecodeStructuralMode Mode = DisableRecover | EnableCachedReg | ExperimentalSupportGC
 
 const (
-	DisableRecover                 Mode                     = 1 << iota // Disable recover() in target programs; show interpreter crash instead.
-	DisableCustomBuiltin                                                // Disable load custom builtin func
-	EnableDumpImports                                                   // print import packages
-	EnableDumpInstr                                                     // Print packages & SSA instruction code
-	EnableTracing                                                       // Print a trace of all instructions as they are interpreted.
-	EnablePrintAny                                                      // Enable builtin print for any type ( struct/array )
-	EnableNoStrict                                                      // Enable no strict mode
-	ExperimentalSupportGC                                               // experimental support runtime.GC
-	SupportMultipleInterp                                               // Support multiple interp, must manual release interp reflectx icall.
-	CheckGopOverloadFunc                                                // Check and skip gop overload func
-	DisableAutoLoadPatchs                                               // Disable automatic loading of package patches.
-	DisableDynamicFuncCallAnalysis                                      // Disable dynamic func call analysis and optimization.
-	OptionLoadRutimeImethod                                             // Option load runtime imethod for less imethod and memory space.
-	OptionLoadAllImethod                                                // Option load all imethod.
-	EnableCachedReg                                                     // Enable per-frame cache registers.
-	DisableMemo                                                         // Disable the optional memo optimizer.
-	EnableGCExecutionPlan                                               // Retained for compatibility; GC liveness plans are always lowered at compile time.
-	EnableInstructionDescriptions                                       // Build typed instruction metadata at load time; requires the instruction build tag; independent of GC plans.
-	EnableInstructionExecution                                          // Select the instruction backend; requires the instruction build tag; generates descriptions, disables memo optimization unless EnableBytecodeDispatch is set, and rejects unsupported instructions (panics with DisableRecover).
-	EnableBytecodeDispatch                                              // Select direct bytecode dispatch with bound executors for complex operations; requires the instruction build tag; takes precedence over EnableInstructionExecution; supports optional memo plugins.
-	OptionLoadDefaultImethod       = 0                                  // Option load default imethod.
-	LastMode                       = EnableBytecodeDispatch             // Last Mode
+	DisableRecover                 Mode = 1 << iota // Disable recover() in target programs; show interpreter crash instead.
+	DisableCustomBuiltin                            // Disable load custom builtin func
+	EnableDumpImports                               // print import packages
+	EnableDumpInstr                                 // Print packages & SSA instruction code
+	EnableTracing                                   // Print a trace of all instructions as they are interpreted.
+	EnablePrintAny                                  // Enable builtin print for any type ( struct/array )
+	EnableNoStrict                                  // Enable no strict mode
+	ExperimentalSupportGC                           // experimental support runtime.GC
+	SupportMultipleInterp                           // Support multiple interp, must manual release interp reflectx icall.
+	CheckGopOverloadFunc                            // Check and skip gop overload func
+	DisableAutoLoadPatchs                           // Disable automatic loading of package patches.
+	DisableDynamicFuncCallAnalysis                  // Disable dynamic func call analysis and optimization.
+	OptionLoadRutimeImethod                         // Option load runtime imethod for less imethod and memory space.
+	OptionLoadAllImethod                            // Option load all imethod.
+	EnableCachedReg                                 // Enable per-frame cache registers.
+	DisableMemo                                     // Disable the optional memo optimizer.
+	EnableGCExecutionPlan                           // Retained for compatibility; GC liveness plans are always lowered at compile time.
+	modeLimit
+	OptionLoadDefaultImethod = 0 // Option load default imethod.
+
+	// LastMode is the highest bit used by ixgo. Extensions allocate bits above it.
+	LastMode = modeLimit >> 1
 )
 
 // Loader types loader interface
@@ -94,32 +94,34 @@ type MethodChecker func(ctx *Context, prog *ssa.Program) func(typ reflect.Type, 
 
 // Context ssa context
 type Context struct {
-	Loader        Loader                                                   // types loader
-	BuildContext  build.Context                                            // build context, default build.Default
-	RunContext    context.Context                                          // run context, default unset
-	Importer      types.Importer                                           // importer
-	output        io.Writer                                                // capture print/println output
-	FileSet       *token.FileSet                                           // file set
-	sizes         types.Sizes                                              // types unsafe sizes
-	Lookup        func(root, path string) (dir string, found bool)         // lookup external import
-	evalCallFn    func(interp *Interp, call *ssa.Call, res ...interface{}) // internal eval func for repl
-	debugFunc     func(*DebugInfo)                                         // debug func
-	entryFunc     func(*FuncInfo)                                          // hook func entry
-	leaveFunc     func(*FuncInfo)                                          // hook func leave
-	execution     *ExecutionTracker                                        // optional execution tracking session
-	panicFunc     func(*PanicInfo)                                         // panic func
-	pkgs          map[string]*SourcePackage                                // imports
-	override      sync.Map                                                 // map[string]reflect.Value, override function
-	evalInit      map[string]bool                                          // eval init check
-	nestedMap     map[*types.Named]int                                     // nested named index
-	rootp         atomic.Pointer[string]                                   // project root
-	callForPool   int                                                      // least call count for enable function pool
-	Mode          Mode                                                     // mode
-	BuilderMode   ssa.BuilderMode                                          // ssa builder mode
-	Builder       *SSABuilder                                              // ssa builder
-	evalMode      bool                                                     // eval mode
-	loadPkgMu     sync.Mutex                                               // load pkg mutex
-	MethodChecker MethodChecker                                            // method checker
+	output        io.Writer
+	debugFunc     func(*DebugInfo)
+	panicFunc     func(*PanicInfo)
+	entryFunc     func(*FuncInfo)
+	leaveFunc     func(*FuncInfo)
+	evalCallFn    func(interface{}, ...interface{})
+	Loader        Loader                                           // types loader
+	BuildContext  build.Context                                    // build context, default build.Default
+	RunContext    context.Context                                  // run context, default unset
+	Importer      types.Importer                                   // importer
+	FileSet       *token.FileSet                                   // file set
+	sizes         types.Sizes                                      // types unsafe sizes
+	Lookup        func(root, path string) (dir string, found bool) // lookup external import
+	execution     *ExecutionTracker                                // optional execution tracking session
+	pkgsMu        sync.RWMutex
+	pkgs          map[string]*SourcePackage // imports
+	override      sync.Map                  // map[string]reflect.Value, override function
+	overrideVer   atomic.Uint64             // bumped on every override store/delete; invalidates invoke caches
+	nestedMap     map[*types.Named]int      // nested named index
+	rootp         atomic.Pointer[string]    // project root
+	callForPool   int                       // least call count for enable function pool
+	Mode          Mode                      // mode
+	Backend       string                    // compiler backend name; empty selects the sole registered backend
+	BuilderMode   ssa.BuilderMode           // ssa builder mode
+	Builder       *SSABuilder               // ssa builder
+	evalMode      bool                      // eval mode
+	loadPkgMu     sync.Mutex                // load pkg mutex
+	MethodChecker MethodChecker             // method checker
 }
 
 func (ctx *Context) setRoot(root string) {
@@ -221,7 +223,7 @@ func NewContext(mode Mode) *Context {
 		ctx.BuilderMode |= ssa.PrintFunctions
 	}
 	if mode&ExperimentalSupportGC != 0 {
-		ctx.RegisterExternal("runtime.GC", runtimeGC)
+		registerRuntimeGC(ctx)
 	}
 	ctx.sizes = types.SizesFor("gc", runtime.GOARCH)
 	ctx.Lookup = new(list.ListDriver).Lookup
@@ -229,14 +231,14 @@ func NewContext(mode Mode) *Context {
 	ctx.Builder = NewSSABuilder(ctx)
 
 	if mode&DisableAutoLoadPatchs == 0 {
-		for path, srcs := range registerPatchs {
+		reg.RangePatches(func(path string, srcs []interface{}) {
 			for _, src := range srcs {
 				err := ctx.RegisterPatch(path, src)
 				if err != nil {
 					log.Printf("import patch %v failed: %v\n", path, err)
 				}
 			}
-		}
+		})
 	}
 	if mode&OptionLoadRutimeImethod != 0 {
 		ctx.MethodChecker = runtimeChecker
@@ -271,8 +273,8 @@ func (ctx *Context) SetLeastCallForEnablePool(count int) {
 	ctx.callForPool = count
 }
 
-// SetDebug enables debug metadata and sets its callback. For compiled code with
-// metadata, the callback can be replaced or cleared without recompilation.
+// SetDebug enables debug metadata and sets the callback for subsequent
+// compilations.
 func (ctx *Context) SetDebug(fn func(*DebugInfo)) {
 	ctx.debugFunc = fn
 	ctx.enableDebug()
@@ -329,6 +331,7 @@ func (ctx *Context) SetFuncHook(entry func(*FuncInfo), leave func(*FuncInfo)) {
 	ctx.leaveFunc = leave
 }
 
+// SetPanic sets the panic callback for subsequently created interpreters.
 func (ctx *Context) SetPanic(fn func(*PanicInfo)) {
 	ctx.panicFunc = fn
 }
@@ -338,8 +341,9 @@ type Frame = frame
 type PanicInfo struct {
 	funcInstr
 	*Frame
-	fset  *token.FileSet
-	Error error // PanicError / FatalError / PlainError / RuntimeError
+	parent *function
+	fset   *token.FileSet
+	Error  error // PanicError / FatalError / PlainError / RuntimeError
 }
 
 // FileSet returns the source file set for this diagnostic. Use it to resolve
@@ -354,6 +358,9 @@ func (i *PanicInfo) FileSet() *token.FileSet {
 }
 
 func (i *PanicInfo) Position() token.Position {
+	if i == nil || i.fset == nil || i.funcInstr == nil {
+		return token.Position{}
+	}
 	return i.fset.Position(i.Pos())
 }
 
@@ -371,31 +378,18 @@ type FunctionInfo interface {
 // functionInfo describes the executable without consulting SSA.
 type functionInfo struct{ fn *function }
 
-func (f functionInfo) Name() string     { return f.fn.metadata.shortName }
-func (f functionInfo) String() string   { return f.fn.metadata.name }
-func (f functionInfo) Type() types.Type { return f.fn.metadata.signature }
-func (f functionInfo) Pos() token.Pos   { return f.fn.metadata.entryPos }
+func (f functionInfo) Name() string     { return functionInfoName(f.fn) }
+func (f functionInfo) String() string   { return functionInfoString(f.fn) }
+func (f functionInfo) Type() types.Type { return functionInfoType(f.fn) }
+func (f functionInfo) Pos() token.Pos   { return functionInfoPos(f.fn) }
 
-// Parent returns the function associated with the diagnostic, or nil if unknown.
+// Parent returns the executable function metadata associated with the diagnostic,
+// or nil if unknown. The result is never an SSA object.
 func (i *PanicInfo) Parent() FunctionInfo {
-	if i == nil {
+	if i == nil || i.parent == nil {
 		return nil
 	}
-	if fn, ok := i.funcInstr.(functionInfo); ok {
-		return fn
-	}
-	if fn, ok := i.funcInstr.(*ssa.Function); ok && fn != nil {
-		return fn
-	}
-	if source, ok := i.funcInstr.(interface{ Parent() *ssa.Function }); ok {
-		if fn := source.Parent(); fn != nil {
-			return fn
-		}
-	}
-	if i.Frame != nil && i.Frame.pfn != nil {
-		return functionInfo{i.Frame.pfn}
-	}
-	return nil
+	return functionInfo{fn: i.parent}
 }
 
 // FunctionName identifies the executing function without exposing compiler objects.
@@ -419,48 +413,53 @@ type funcInstr interface {
 	String() string
 }
 
-func (ctx *Context) handlePanic(fr *frame, fn funcInstr, err error) error {
-	fset := ctx.FileSet
-	if fr != nil && fr.pfn != nil && fr.pfn.metadata.fileSet != nil {
-		fset = fr.pfn.metadata.fileSet
-	} else if bf, ok := fn.(functionInfo); ok {
-		fset = bf.fn.metadata.fileSet
-	} else if sf, ok := fn.(*ssa.Function); ok && sf != nil && sf.Prog != nil {
-		fset = sf.Prog.Fset
-	}
-	info := &PanicInfo{funcInstr: fn, Frame: fr, fset: fset, Error: err}
-	ctx.panicFunc(info)
-	if info.Error != nil {
-		return info.Error
-	}
-	return err
-}
-
-// RegisterExternal register external value must variable address or func.
+// RegisterExternal registers an external variable address or func for this
+// Context; pass a nil value to remove the key.
+//
+// Besides direct calls and variable references, a method-shaped key such as
+// "(*net.Dialer).DialContext" or "(time.Time).Year" overrides interface
+// method dispatch. When the receiver type has no interpreted method set, the
+// precedence is override, then direct-call adapter, then native method; an
+// interpreted method (msets) always wins. A value-form registration "(T).M"
+// also covers invoke sites holding *T (the pointer is dereferenced first);
+// a pointer key "(*T).M" requires a *T replacement. The replacement's
+// receiver parameter must match the key's receiver type (an empty interface
+// is also accepted) or the interpreter panics naming the key. A per-Context
+// registration wins over a process-global RegisterExternal key; the nil form
+// removes only the Context entry. Later registrations take effect on
+// already-compiled invoke sites. Invalid values are logged and ignored.
 func (ctx *Context) RegisterExternal(key string, i interface{}) {
 	if i == nil {
-		ctx.override.Delete(key)
+		if _, loaded := ctx.override.LoadAndDelete(key); loaded {
+			ctx.overrideVer.Add(1)
+		}
 		return
 	}
 	v := reflect.ValueOf(i)
 	switch v.Kind() {
 	case reflect.Func, reflect.Ptr:
 		ctx.override.Store(key, v)
+		ctx.overrideVer.Add(1)
 	default:
-		log.Printf("register external must variable address or func. not %v\n", v.Kind())
+		log.Printf("register external %q: expected a pointer or function, got %v", key, v.Kind())
 	}
 }
 
-// SetPrintOutput is captured builtin print/println output
+// LookupExternal resolves an external binding, checking this Context first.
+func (ctx *Context) LookupExternal(name string) (reflect.Value, bool) {
+	if v, ok := ctx.override.Load(name); ok {
+		return v.(reflect.Value), true
+	}
+	return reg.LookupExternal(name)
+}
+
+// SetPrintOutput sets where subsequently created interpreters write print output.
 func (ctx *Context) SetPrintOutput(output *bytes.Buffer) {
-	ctx.output = output
-}
-
-func (ctx *Context) writeOutput(data []byte) (n int, err error) {
-	if ctx.output != nil {
-		return ctx.output.Write(data)
+	if output == nil {
+		ctx.output = nil
+	} else {
+		ctx.output = output
 	}
-	return os.Stdout.Write(data)
 }
 
 func (ctx *Context) LoadDir(dir string, test bool) (pkg *ssa.Package, err error) {
@@ -524,7 +523,7 @@ var (
 	sourceProcessor = make(map[string]SourceProcessFunc)
 )
 
-// EmbedProcessor handles processing of embed directives and returns a embed data AST file.
+// EmbedProcessor handles processing of embed directives and returns an embed data AST file.
 type EmbedProcessor interface {
 	LoadPkg(bp *build.Package, fset *token.FileSet, files []*ast.File, test bool, xtest bool) (*ast.File, error)
 	LoadFiles(pkgName string, dir string, fset *token.FileSet, files []*ast.File) (*ast.File, error)
@@ -560,7 +559,20 @@ func (ctx *Context) AddImport(path string, dir string) (err error) {
 }
 
 func (ctx *Context) SourcePackage(path string) *SourcePackage {
+	ctx.pkgsMu.RLock()
+	defer ctx.pkgsMu.RUnlock()
 	return ctx.pkgs[path]
+}
+
+func (ctx *Context) setSourcePackage(path string, pkg *SourcePackage) {
+	ctx.pkgsMu.Lock()
+	ctx.pkgs[path] = pkg
+	ctx.pkgsMu.Unlock()
+}
+
+// NestedMap returns the stable indices assigned to function-local named types.
+func (ctx *Context) NestedMap() map[*types.Named]int {
+	return ctx.nestedMap
 }
 
 func (ctx *Context) RegisterPatch(pkg string, src interface{}) error {
@@ -571,7 +583,7 @@ func (ctx *Context) RegisterPatch(pkg string, src interface{}) error {
 		return err
 	}
 	path := pkg + "@patch"
-	if sp := ctx.pkgs[path]; sp != nil {
+	if sp := ctx.SourcePackage(path); sp != nil {
 		sp.Files = append(sp.Files, file)
 	} else {
 		sp := ctx.addSourceFile(path, file)
@@ -618,7 +630,7 @@ func (ctx *Context) addSourceFile(path string, file *ast.File) *SourcePackage {
 		Package: pkg,
 		Files:   []*ast.File{file},
 	}
-	ctx.pkgs[path] = tp
+	ctx.setSourcePackage(path, tp)
 	return tp
 }
 
@@ -645,7 +657,7 @@ func (ctx *Context) loadPackage(bp *build.Package, path string, dir string) (*So
 		Dir:     dir,
 		Context: ctx,
 	}
-	ctx.pkgs[path] = tp
+	ctx.setSourcePackage(path, tp)
 	return tp, nil
 }
 
@@ -684,7 +696,7 @@ func (ctx *Context) loadTestPackage(bp *build.Package, path string, dir string) 
 		Context: ctx,
 		NoCache: true,
 	}
-	ctx.pkgs[path] = tp
+	ctx.setSourcePackage(path, tp)
 	if len(bp.XTestGoFiles) > 0 {
 		files, err := ctx.parseGoFiles(dir, bp.XTestGoFiles)
 		if err != nil {
@@ -706,7 +718,7 @@ func (ctx *Context) loadTestPackage(bp *build.Package, path string, dir string) 
 			Context: ctx,
 			NoCache: true,
 		}
-		ctx.pkgs[path+"_test"] = tp
+		ctx.setSourcePackage(path+"_test", tp)
 	}
 	data, err := testProcessor.LoadMain(&ctx.BuildContext, bp)
 	if err != nil {
@@ -833,7 +845,7 @@ func (ctx *Context) loadAstFile(path string, file *ast.File) (*ssa.Package, erro
 	if err := sp.Load(); err != nil {
 		return nil, err
 	}
-	ctx.pkgs[path] = sp
+	ctx.setSourcePackage(path, sp)
 	return ctx.buildMain(sp)
 }
 
@@ -870,73 +882,11 @@ func (ctx *Context) RunPkg(mainPkg *ssa.Package, input string, args []string) (e
 	return ctx.RunInterp(interp, input, args)
 }
 
+// RunInterp runs init and main with os.Args set to input followed by args.
+// It temporarily changes process-wide command-line state; callers must avoid
+// overlapping runs and coordinate other access to that state.
 func (ctx *Context) RunInterp(interp *Interp, input string, args []string) (exitCode int, err error) {
-	if ctx.RunContext != nil {
-		return ctx.runInterpWithContext(interp, input, args, ctx.RunContext)
-	}
-	return ctx.runInterp(interp, input, args)
-}
-
-func (p *Context) runInterpWithContext(interp *Interp, input string, args []string, ctx context.Context) (int, error) {
-	var exitCode int
-	var err error
-	ch := make(chan error, 1)
-	interp.cherror = make(chan PanicError)
-	go func() {
-		exitCode, err = p.runInterp(interp, input, args)
-		ch <- err
-	}()
-	select {
-	case <-ctx.Done():
-		interp.Abort()
-		select {
-		case <-time.After(1e9):
-			exitCode = 2
-			err = fmt.Errorf("interrupt timeout: all goroutines are asleep - deadlock!")
-		case <-ch:
-			err = ctx.Err()
-		}
-	case err = <-ch:
-	case e := <-interp.cherror:
-		switch v := e.Value.(type) {
-		case exitPanic:
-			exitCode = int(v)
-		default:
-			err = e
-			interp.Abort()
-			exitCode = 2
-		}
-	}
-	return exitCode, err
-}
-
-var (
-	commandMu sync.Mutex // command args mutex
-)
-
-func (ctx *Context) runInterp(interp *Interp, input string, args []string) (exitCode int, err error) {
-	// reset os args and flag
-	commandMu.Lock()
-	oldArgs := os.Args
-	oldFlagCommandLine := flag.CommandLine
-	os.Args = []string{input}
-	if args != nil {
-		os.Args = append(os.Args, args...)
-	}
-	if !flag.Parsed() {
-		flag.CommandLine = flag.NewFlagSet(os.Args[0], flag.ExitOnError)
-	}
-	commandMu.Unlock()
-	defer func() {
-		commandMu.Lock()
-		os.Args = oldArgs
-		flag.CommandLine = oldFlagCommandLine
-		commandMu.Unlock()
-	}()
-	if err = interp.RunInit(); err != nil {
-		return 2, err
-	}
-	return interp.RunMain()
+	return interp.runProgram(ctx.RunContext, input, args)
 }
 
 func (ctx *Context) RunFunc(mainPkg *ssa.Package, fnname string, args ...Value) (ret Value, err error) {
@@ -951,10 +901,6 @@ func (ctx *Context) NewInterp(mainPkg *ssa.Package) (*Interp, error) {
 	return NewInterp(ctx, mainPkg)
 }
 
-var (
-	testInit bool // fix testing second loading error "flag provided but not defined"
-)
-
 func (ctx *Context) TestPkg(pkg *ssa.Package, input string, args []string) error {
 	var failed bool
 	start := time.Now()
@@ -966,28 +912,11 @@ func (ctx *Context) TestPkg(pkg *ssa.Package, input string, args []string) error
 			fmt.Fprintf(os.Stdout, "ok\t%s %0.3fs\n", pkg.Pkg.Path(), sec)
 		}
 	}()
-	commandMu.Lock()
-	oldArgs := os.Args
-	oldFlagCommandLine := flag.CommandLine
-	os.Args = []string{input}
-	if args != nil && !testInit {
-		os.Args = append(os.Args, args...)
-	}
-	testInit = true
-	if !flag.Parsed() {
-		flag.CommandLine = flag.NewFlagSet(os.Args[0], flag.ExitOnError)
-	}
-	commandMu.Unlock()
-	defer func() {
-		commandMu.Lock()
-		os.Args = oldArgs
-		flag.CommandLine = oldFlagCommandLine
-		commandMu.Unlock()
-	}()
+	defer installCommandState(input, args, true).restore()
 	interp, err := NewInterp(ctx, pkg)
 	if err != nil {
 		failed = true
-		fmt.Printf("create interp failed: %v\n", err)
+		return fmt.Errorf("create interp failed: %w", err)
 	}
 	defer interp.UnsafeRelease()
 	if err = interp.RunInit(); err != nil {
@@ -1109,7 +1038,7 @@ func (b *SSABuilder) applyImportPatches(p *types.Package) {
 			// skip p.path is pkg@patch
 			continue
 		}
-		if pkg, ok := ctx.pkgs[patch]; ok && pkg.Loaded() {
+		if pkg := ctx.SourcePackage(patch); pkg != nil && pkg.Loaded() {
 			addin = append(addin, pkg.Package)
 		}
 	}
@@ -1131,7 +1060,7 @@ func (b *SSABuilder) BuildPackages(pkgs []*types.Package) {
 	for _, p := range pkgs {
 		if !b.created[p] {
 			b.created[p] = true
-			if pkg, ok := ctx.pkgs[p.Path()]; ok {
+			if pkg := ctx.SourcePackage(p.Path()); pkg != nil {
 				if !pkg.Loaded() {
 					continue
 				}

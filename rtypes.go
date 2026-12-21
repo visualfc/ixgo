@@ -28,8 +28,42 @@ import (
 	"sync"
 
 	"github.com/goplus/ixgo/internal/aliasload"
+	"github.com/goplus/ixgo/internal/typesrecord"
 	"github.com/goplus/ixgo/internal/typesutil"
+	"github.com/goplus/ixgo/reg"
+	"github.com/goplus/reflectx"
 	"golang.org/x/tools/go/types/typeutil"
+)
+
+type FindMethod = typesrecord.FindMethod
+type TypesRecord = typesrecord.TypesRecord
+
+// TypeLookup maps between Go types and registered host types.
+type TypeLookup = typesrecord.TypeLookup
+
+// NewTypesRecord creates a runtime type converter using the supplied reflection
+// context and method-set cache. The caller selects and initializes the context.
+func NewTypesRecord(rctx *reflectx.Context, methodSets *typeutil.MethodSetCache, lookup TypeLookup, finder FindMethod, nested map[*types.Named]int, checkXGo bool) *TypesRecord {
+	return typesrecord.New(rctx, methodSets, lookup, finder, nested, checkXGo)
+}
+
+// newRuntimeReflectContext resets the shared context before single-interpreter use.
+func newRuntimeReflectContext(mode Mode) *reflectx.Context {
+	if mode&SupportMultipleInterp != 0 {
+		return reflectx.NewContext()
+	}
+	reflectx.ResetAll()
+	rctx := reflectx.Default
+	rctx.Reset()
+	return rctx
+}
+
+// _unused marks placeholder signatures for linker-pruned private methods.
+type _unused struct{}
+
+var (
+	tyUnused     = reflect.TypeFor[_unused]()
+	tyUnusedFunc = reflect.TypeFor[func(_unused)]()
 )
 
 var (
@@ -122,6 +156,18 @@ func lookupReflectByNamed(p *Package, name string) (reflect.Type, bool) {
 	if rt, ok := p.Interfaces[name]; ok {
 		return rt, true
 	}
+	for _, v := range p.Vars {
+		if !v.IsValid() {
+			continue
+		}
+		t := v.Type()
+		if t.Kind() == reflect.Pointer {
+			t = t.Elem()
+		}
+		if t.Name() == name {
+			return t, true
+		}
+	}
 	return nil, false
 }
 
@@ -170,25 +216,24 @@ func (r *TypesLoader) Import(path string) (*types.Package, error) {
 			if load, ok := r.pkgloads[path]; ok {
 				load()
 			}
-			if pload, ok := registerPkgs[path]; ok {
-				r.installed[path] = pload.Package()
+			if pkg, ok := LookupPackage(path); ok {
+				r.installed[path] = pkg
 			}
 		}
 		return p, nil
 	}
-	pload, ok := registerPkgs[path]
+	pkg, ok := LookupPackage(path)
 	if !ok {
 		return nil, fmt.Errorf("not found package %v", path)
 	}
-	pkg := pload.Package()
 	p := types.NewPackage(pkg.Path, pkg.Name)
 	r.packages[path] = p
 	for dep := range pkg.Deps {
 		r.Import(dep)
 	}
 	if len(pkg.Source) > 0 {
-		tp, ok := r.ctx.pkgs[pkg.Path]
-		if !ok {
+		tp := r.ctx.SourcePackage(pkg.Path)
+		if tp == nil {
 			var err error
 			tp, err = r.ctx.addImportFile(pkg.Path, pkg.Name+".go", pkg.Source)
 			if err != nil {
@@ -368,7 +413,7 @@ func (r *TypesLoader) GetPackage(pkg string) *types.Package {
 	if p, ok := r.packages[pkg]; ok {
 		return p
 	}
-	if _, ok := registerPkgs[pkg]; ok {
+	if reg.HasPackage(pkg) {
 		p, err := r.Import(pkg)
 		if err == nil {
 			return p

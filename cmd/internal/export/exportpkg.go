@@ -120,10 +120,10 @@ func exportPkg(pkg *Package, sname string, id string, tagList []string, fname st
 		pkg.Path = path.Clean(flagCustomPkg)
 		pkg.Name = path.Base(pkg.Path)
 	}
-	if flagExportLazy {
+	if flagExportLazy && !flagDirectCallsOnly {
 		tmpl = strings.Replace(tmpl, "$INIT", "", 1)
-		tmpl = strings.Replace(tmpl, "ixgo.RegisterPackage(",
-			`ixgo.RegisterPackageLazy("$PKGPATH",func() *ixgo.Package {$INIT
+		tmpl = strings.Replace(tmpl, "reg.RegisterPackage(",
+			`reg.RegisterPackageLazy("$PKGPATH",func() *reg.Package {$INIT
 	return `, 1)
 		tmpl = strings.Replace(tmpl, "})", "}\n\t})", 1)
 	}
@@ -134,24 +134,33 @@ func exportPkg(pkg *Package, sname string, id string, tagList []string, fname st
 		importAliases["github.com/goplus/ixgo/alias"] = "alias"
 		ext = "\nAlias: map[string]alias.Type{" + joinList(pkg.Alias) + "},"
 	}
-	imports = append(imports, "", `"github.com/goplus/ixgo"`)
-	importAliases["github.com/goplus/ixgo"] = "ixgo"
-	if pkg.TypesData != nil {
+	imports = append(imports, "", `"github.com/goplus/ixgo/reg"`)
+	importAliases["github.com/goplus/ixgo/reg"] = "reg"
+	if !flagDirectCallsOnly && pkg.TypesData != nil && !pkg.IsEmpty() && len(pkg.Source) == 0 {
 		imports = append(imports, `"github.com/goplus/ixgo/xgobuild/typesdata"`, `_ "embed"`)
 		importAliases["github.com/goplus/ixgo/xgobuild/typesdata"] = "typesdata"
+	}
+	usedAliases := map[string]bool{sname: true}
+	for _, alias := range importAliases {
+		usedAliases[alias] = true
 	}
 	entries, adapters := pkg.directCalls.render(sname, func(importPath, packageName string) string {
 		if alias, ok := importAliases[importPath]; ok {
 			return alias
 		}
-		importAliases[importPath] = packageName
-		imports = append(imports, fmt.Sprintf("%s %q", packageName, importPath))
-		return packageName
+		alias := packageName
+		for n := 2; usedAliases[alias]; n++ {
+			alias = fmt.Sprintf("%s%d", packageName, n)
+		}
+		usedAliases[alias] = true
+		importAliases[importPath] = alias
+		imports = append(imports, fmt.Sprintf("%s %q", alias, importPath))
+		return alias
 	})
 	var directCalls string
 	var directCallsOnly string
 	if len(entries) != 0 {
-		directCalls = fmt.Sprintf("\n\tixgo.RegisterDirectCalls(%q, map[string]ixgo.DirectCallAdapter{%s})", pkg.Path, joinList(entries))
+		directCalls = fmt.Sprintf("\n\treg.RegisterDirectCalls(%q, map[string]reg.DirectCallAdapter{%s})", pkg.Path, joinList(entries))
 		directCallsOnly = joinList(entries)
 	}
 	directCallAdapters := strings.Join(adapters, "\n\n")
@@ -196,7 +205,7 @@ import (
 )
 
 func init() {$INIT
-	ixgo.RegisterPackage(&ixgo.Package {
+	reg.RegisterPackage(&reg.Package {
 		Name: "$PKGNAME",
 		Path: "$PKGPATH",
 		Deps: map[string]string{$DEPS},
@@ -205,8 +214,8 @@ func init() {$INIT
 		AliasTypes: map[string]reflect.Type{$ALIASTYPES},
 		Vars: map[string]reflect.Value{$VARS},
 		Funcs: map[string]reflect.Value{$FUNCS},
-		TypedConsts: map[string]ixgo.TypedConst{$TYPEDCONSTS},
-		UntypedConsts: map[string]ixgo.UntypedConst{$UNTYPEDCONSTS},$EXT
+		TypedConsts: map[string]reg.TypedConst{$TYPEDCONSTS},
+		UntypedConsts: map[string]reg.UntypedConst{$UNTYPEDCONSTS},$EXT
 	})$DIRECTCALLS
 }
 
@@ -224,7 +233,7 @@ import (
 )
 
 func init() {
-	ixgo.RegisterDirectCalls("$PKGPATH", map[string]ixgo.DirectCallAdapter{$D_CALLS_ONLY})
+	reg.RegisterDirectCalls("$PKGPATH", map[string]reg.DirectCallAdapter{$D_CALLS_ONLY})
 }
 
 $DIRECTCALLADAPTERS
@@ -244,7 +253,7 @@ import (
 var $TYPESNAME []byte
 
 func init() {$INIT
-	ixgo.RegisterPackage(&ixgo.Package {
+	reg.RegisterPackage(&reg.Package {
 		Name: "$PKGNAME",
 		Path: "$PKGPATH",
 		Deps: map[string]string{$DEPS},
@@ -253,8 +262,8 @@ func init() {$INIT
 		AliasTypes: map[string]reflect.Type{$ALIASTYPES},
 		Vars: map[string]reflect.Value{$VARS},
 		Funcs: map[string]reflect.Value{$FUNCS},
-		TypedConsts: map[string]ixgo.TypedConst{$TYPEDCONSTS},
-		UntypedConsts: map[string]ixgo.UntypedConst{$UNTYPEDCONSTS},
+		TypedConsts: map[string]reg.TypedConst{$TYPEDCONSTS},
+		UntypedConsts: map[string]reg.UntypedConst{$UNTYPEDCONSTS},
 		Import: typesdata.ImportFunc("$PKGPATH", $TYPESNAME),$EXT
 	})$DIRECTCALLS
 }
@@ -273,7 +282,7 @@ import (
 )
 
 func init() {$INIT
-	ixgo.RegisterPackage(&ixgo.Package {
+	reg.RegisterPackage(&reg.Package {
 		Name: "$PKGNAME",
 		Path: "$PKGPATH",
 		Deps: map[string]string{$DEPS},$EXT
@@ -294,7 +303,7 @@ import (
 )
 
 func init() {$INIT
-	ixgo.RegisterPackage(&ixgo.Package {
+	reg.RegisterPackage(&reg.Package {
 		Name: "$PKGNAME",
 		Path: "$PKGPATH",
 		Deps: map[string]string{$DEPS},
@@ -303,8 +312,8 @@ func init() {$INIT
 		AliasTypes: map[string]reflect.Type{$ALIASTYPES},
 		Vars: map[string]reflect.Value{$VARS},
 		Funcs: map[string]reflect.Value{$FUNCS},
-		TypedConsts: map[string]ixgo.TypedConst{$TYPEDCONSTS},
-		UntypedConsts: map[string]ixgo.UntypedConst{$UNTYPEDCONSTS},
+		TypedConsts: map[string]reg.TypedConst{$TYPEDCONSTS},
+		UntypedConsts: map[string]reg.UntypedConst{$UNTYPEDCONSTS},
 		Source: source,$EXT
 	})$DIRECTCALLS
 }
@@ -325,7 +334,7 @@ import (
 )
 
 func init() {$INIT
-	ixgo.RegisterPackage(&ixgo.Package {
+	reg.RegisterPackage(&reg.Package {
 		Name: "$PKGNAME",
 		Path: "$PKGPATH",
 		Deps: map[string]string{$DEPS},

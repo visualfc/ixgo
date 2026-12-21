@@ -1,3 +1,5 @@
+//go:build ixgo_legacy_stack
+
 package ixgo
 
 import (
@@ -6,12 +8,51 @@ import (
 	"go/types"
 	"reflect"
 	"strings"
+	"sync"
 	"sync/atomic"
 
 	"github.com/goplus/ixgo/load"
 	"github.com/goplus/reflectx"
+	"github.com/visualfc/xtype"
 	"golang.org/x/tools/go/ssa"
 )
+
+// NewInterp compiles the SSA package and creates its runtime interpreter.
+func NewInterp(ctx *Context, mainpkg *ssa.Package) (*Interp, error) {
+	return NewCompiler(ctx, mainpkg).NewInterp()
+}
+
+func (c *Compiler) newInterp(globals map[string]interface{}) (*Interp, error) {
+	return c.newInterpConfigured(globals, nil)
+}
+
+func (c *Compiler) newInterpConfigured(globals map[string]interface{}, settings *InterpConfig) (*Interp, error) {
+	if err := c.beginCompile(); err != nil {
+		return nil, err
+	}
+	config := c.ctx.runtimeConfig(settings)
+	if c.mainpkg != nil && c.mainpkg.Prog.Fset != nil {
+		config.FileSet = c.mainpkg.Prog.Fset
+	}
+	i := newRuntimeInterp(config)
+	if err := c.compileInto(i, globals); err != nil {
+		return i, err
+	}
+	return i, nil
+}
+
+func (ctx *Context) runtimeConfig(settings *InterpConfig) InterpConfig {
+	config := InterpConfig{Mode: ctx.Mode, CallForPool: ctx.callForPool, Output: ctx.output, PanicFunc: ctx.panicFunc, ExecutionTracker: ctx.execution}
+	if settings != nil {
+		config = *settings
+	}
+	config.Override = &ctx.override
+	config.OverrideVer = &ctx.overrideVer
+	if config.FileSet == nil {
+		config.FileSet = ctx.FileSet
+	}
+	return config
+}
 
 // Compiler compiles an SSA package into the runtime-bound function backend.
 // The compiled functions keep their existing Interp ownership so the stack
@@ -19,9 +60,9 @@ import (
 type Compiler struct {
 	ctx     *Context
 	mainpkg *ssa.Package
-	rctx    *reflectx.Context
 	*functionIndex
 	replFunctions      map[*ssa.Function]*function
+	replInit           *replInitLayout
 	used               atomic.Bool
 	keepCompileRecords bool // for tests that inspect lowering
 }
@@ -29,6 +70,7 @@ type Compiler struct {
 // functionIndex belongs to Compiler. The method finder borrows it during
 // type conversion without retaining Compiler itself.
 type functionIndex struct {
+	source    *Context
 	funcs     map[*ssa.Function]*compileFunction // nil marks a visited external function
 	freeFuncs []compileFunction
 }
@@ -61,12 +103,10 @@ func (c *functionIndex) functionRecord(i *Interp, fn *ssa.Function) *compileFunc
 	}
 	f = &c.freeFuncs[0]
 	c.freeFuncs = c.freeFuncs[1:]
-	nres := fn.Signature.Results().Len()
-	p := &function{Interp: i, functionCode: functionCode{narg: len(fn.Params), nenv: len(fn.FreeVars), nres: nres, stack: make([]value, nres)}}
+	p := i.reserveFunction(len(fn.Params), len(fn.FreeVars), fn.Signature.Results().Len())
 	// An existing nil record marks an external function with no body to lower.
 	*f = compileFunction{functions: c, fn: p, Fn: fn, started: seen}
 	c.funcs[fn] = f
-	i.funcs = append(i.funcs, p)
 	return f
 }
 
@@ -92,13 +132,10 @@ type compileMethodFinder struct {
 
 func (f compileMethodFinder) FindMethod(mtyp reflect.Type, method *types.Func) func([]reflect.Value) []reflect.Value {
 	i := f.interp
-	if i.methods[method] == nil {
+	if !i.hasMethodBinding(method) {
 		if recv := method.Signature().Recv(); recv != nil {
 			if fn := f.prog.LookupMethod(recv.Type(), method.Pkg(), method.Name()); fn != nil {
-				if i.methods == nil {
-					i.methods = make(map[*types.Func]*function)
-				}
-				i.methods[method] = f.functions.functionRecord(i, fn).fn
+				i.bindMethod(method, f.functions.functionRecord(i, fn).fn)
 			}
 		}
 	}
@@ -106,18 +143,18 @@ func (f compileMethodFinder) FindMethod(mtyp reflect.Type, method *types.Func) f
 }
 
 // NewCompiler creates a compiler for mainpkg. The compiler is single-use.
-func NewCompiler(ctx *Context, mainpkg *ssa.Package, rctx *reflectx.Context) *Compiler {
-	return &Compiler{ctx: ctx, mainpkg: mainpkg, rctx: rctx}
-}
-
-// NewCompiler creates a single-use compiler for mainpkg in this context.
-func (ctx *Context) NewCompiler(mainpkg *ssa.Package) *Compiler {
-	return NewCompiler(ctx, mainpkg, nil)
+func NewCompiler(ctx *Context, mainpkg *ssa.Package) *Compiler {
+	return &Compiler{ctx: ctx, mainpkg: mainpkg}
 }
 
 // NewInterp compiles the package and creates its runtime interpreter.
 func (c *Compiler) NewInterp() (*Interp, error) {
 	return c.newInterp(nil)
+}
+
+// NewInterpWithConfig compiles with explicit execution settings.
+func (c *Compiler) NewInterpWithConfig(config InterpConfig) (*Interp, error) {
+	return c.newInterpConfigured(nil, &config)
 }
 
 // MainPkg returns the source package being compiled.
@@ -187,40 +224,25 @@ func (c *Compiler) compileInto(i *Interp, globals map[string]interface{}) error 
 	ctx, mainpkg := c.ctx, c.mainpkg
 	ctx.loadPkgMu.Lock()
 	defer ctx.loadPkgMu.Unlock()
-	i.beginSourceBytecodeCompile()
-	dispatch := ctx.Mode&EnableBytecodeDispatch != 0
-	c.functionIndex = &functionIndex{funcs: make(map[*ssa.Function]*compileFunction, len(mainpkg.Members))}
+	i.beginSourceBuild()
+	c.functionIndex = &functionIndex{source: ctx, funcs: make(map[*ssa.Function]*compileFunction, len(mainpkg.Members))}
 	defer func() {
 		c.freeFuncs = nil
-		c.rctx = nil
 		if !c.keepCompileRecords {
 			c.funcs = nil
 		}
 	}()
 
 	prog := mainpkg.Prog
-	i.fileSet = prog.Fset
+	record := i.bindSourceTypes(prog.Fset, &prog.MethodSets, ctx.Loader,
+		compileMethodFinder{c.functionIndex, i, prog}, ctx.nestedMap, ctx.Mode&CheckGopOverloadFunc != 0)
 	if ctx.MethodChecker != nil {
-		check := ctx.MethodChecker(ctx, prog)
-		i.rctx.SetHasImethod(func(typ reflect.Type, method reflectx.Method) bool {
-			if method.Type == tyUnusedFunc || method.FuncId == -1 {
-				return false
-			}
-			return check(typ, method)
-		})
+		i.bindSourceMethodChecker(ctx.MethodChecker(ctx, prog))
 	}
 
-	i.funcs = make([]*function, 0, len(mainpkg.Members)+8)
-	i.methods = nil
-	clear(i.msets)
-	// Share the builder's warmed method sets only during lowering. The
-	// cache is embedded in prog, so drop the pointer before returning.
-	i.record = NewTypesRecord(i.rctx, &prog.MethodSets, ctx.Loader, compileMethodFinder{c.functionIndex, i, prog}, ctx.nestedMap, ctx.Mode&CheckGopOverloadFunc != 0)
-	defer func() {
-		i.record.methodSets.Store(nil)
-		i.record.finder = i
-	}()
-	c.loadPackageTypes(i.record)
+	i.beginFunctionBindings(len(mainpkg.Members) + 8)
+	defer i.finishSourceTypeBindings()
+	c.loadPackageTypes(record)
 
 	var pkgs []*ssa.Package
 	var links []*load.LinkSym
@@ -237,12 +259,8 @@ func (c *Compiler) compileInto(i *Interp, globals map[string]interface{}) error 
 			}
 			typ := i.preToType(deref(v.Type()))
 			key := v.String()
-			if ext, ok := findExternValue(i, key); ok && ext.Kind() == reflect.Ptr && ext.Elem().Type() == typ {
-				i.globals[key] = ext.Interface()
-				i.chkinit[key] = true
-			} else {
-				i.globals[key] = reflect.New(typ).Interface()
-			}
+			ext, _ := findExternValue(&ctx.override, key)
+			i.bindSourceGlobal(key, typ, ext)
 		}
 	}
 	for _, sp := range ctx.pkgs {
@@ -252,25 +270,17 @@ func (c *Compiler) compileInto(i *Interp, globals map[string]interface{}) error 
 			}
 			localName := link.PkgPath + "." + link.Name
 			targetName := link.Linkname.PkgPath + "." + link.Linkname.Name
-			if _, ok := i.globals[localName]; !ok {
+			if !i.hasGlobal(localName) {
 				continue
 			}
-			if ext, ok := findExternVar(i, link.Linkname.PkgPath, link.Linkname.Name); ok && ext.Kind() == reflect.Ptr {
-				i.globals[localName] = ext.Interface()
-				i.chkinit[targetName] = true
-				links = append(links, link)
-			} else if v, ok := i.globals[targetName]; ok {
-				i.globals[localName] = v
+			ext, _ := findExternVar(&ctx.override, ctx.Loader, link.Linkname.PkgPath, link.Linkname.Name)
+			if i.bindSourceGlobalLink(localName, targetName, ext) {
 				links = append(links, link)
 			}
 		}
 	}
 	if globals != nil {
-		for k, v := range globals {
-			if _, ok := i.globals[k]; ok {
-				i.globals[k] = v
-			}
-		}
+		i.restoreReplGlobals(globals)
 	}
 
 	if err := c.checkPackages(i, prog, pkgs); err != nil {
@@ -279,12 +289,19 @@ func (c *Compiler) compileInto(i *Interp, globals map[string]interface{}) error 
 	for _, link := range links {
 		localName := link.PkgPath + "." + link.Name
 		targetName := link.Linkname.PkgPath + "." + link.Linkname.Name
-		if i.chkinit[localName] && i.chkinit[targetName] {
+		if i.hasGlobalInitConflict(localName, targetName) {
 			return fmt.Errorf("duplicated definition of symbol %v, from %v and %v", targetName, link.PkgPath, link.Linkname.PkgPath)
 		}
 	}
 	c.bindMainMembers(i, mainpkg)
 	if ctx.evalMode {
+		if mainpkg.Func(replInitMarker) != nil {
+			layout, err := describeReplInit(c.recordFor(mainpkg.Func("init")))
+			if err != nil {
+				return err
+			}
+			c.replInit = layout
+		}
 		c.replFunctions = make(map[*ssa.Function]*function, len(c.funcs))
 		for fn, f := range c.funcs {
 			if f != nil && f.started {
@@ -292,22 +309,17 @@ func (c *Compiler) compileInto(i *Interp, globals map[string]interface{}) error 
 			}
 		}
 	}
-	if dispatch {
-		c.bindBytecodeMembers(i, packages)
-	}
-	i.finishSourceBytecodeCompile(mainpkg.Pkg.Path(), dispatch, ctx.Mode&bytecodeStructuralMode)
 	return nil
 }
 
 // bindMainMembers records the executable package-level entry points.
 func (c *Compiler) bindMainMembers(i *Interp, pkg *ssa.Package) {
-	i.entries = make(map[string]namedEntry)
-	i.mainTypes = pkg.Pkg
+	i.beginEntryBindings(pkg.Pkg)
 	for name, m := range pkg.Members {
 		switch m := m.(type) {
 		case *ssa.Function:
 			if fn := c.functionBinding(m); fn != nil {
-				i.entries[name] = namedEntry{fn, m.Type()}
+				i.bindEntry(name, fn, m.Type())
 			}
 		}
 	}
@@ -315,7 +327,7 @@ func (c *Compiler) bindMainMembers(i *Interp, pkg *ssa.Package) {
 
 // loadPackageTypes converts concrete main-package types while the compile-time
 // finder can reserve reflection targets. The visitor lowers those targets even
-// for types first accessed through GetType after compilation.
+// for types first accessed through GetSymbol after compilation.
 func (c *Compiler) loadPackageTypes(r *TypesRecord) {
 	checked := make(map[types.Type]bool)
 	for _, v := range c.mainpkg.Members {
@@ -329,4 +341,362 @@ func (c *Compiler) loadPackageTypes(r *TypesRecord) {
 		}
 		r.ToType(typ)
 	}
+}
+
+// planCleanup selects slots to clear and reusable locals to zero.
+// Templates are kept; callers copy results out before their slots are cleared.
+// Slots that cannot hold pointers are left dirty: the next call overwrites
+// them, and leftover basic values do not keep heap objects alive.
+//
+// Result slots [0, nres) are written by Return and are not in p.index.
+// Params and free vars are registered in p.index before planning cleanup, so the
+// index loop classifies them.
+func (p *compileFunction) planCleanup() {
+	f := p.fn
+	var keepBuffer [64]bool
+	var keep []bool
+	if n := len(f.stack); n <= len(keepBuffer) {
+		keep = keepBuffer[:n]
+	} else {
+		keep = make([]bool, n)
+	}
+	if f.Interp.config.ExecutionTracker != nil {
+		// The tracker clears references on leave; retain its state for reuse.
+		keep[f.executionReg()] = true
+	}
+	if res := p.Fn.Signature.Results(); res != nil {
+		for i := 0; i < res.Len(); i++ {
+			if !typesMayRef(res.At(i).Type()) {
+				keep[i] = true
+			}
+		}
+	}
+	for v, encoded := range p.index {
+		reg := register(encoded & 0xffffff)
+		if kind(encoded >> 30).isStatic() {
+			keep[reg] = true
+			continue
+		}
+		if alloc, ok := v.(*ssa.Alloc); ok && !alloc.Heap {
+			keep[reg] = true
+			if hasRefs(f.Interp.preToType(alloc.Type()).Elem()) {
+				f.addReusableLocal(reg)
+			}
+			continue
+		}
+		if !typesMayRef(v.Type()) {
+			keep[reg] = true
+		}
+	}
+	for _, reg := range p.elidedTuples {
+		// Direct Extract writes bypass these tuple slots. The first slot may
+		// additionally hold a cleaned child frame; later slots remain empty.
+		keep[reg] = true
+	}
+	f.setClearRanges(keep)
+}
+
+// typesMayRef reports whether a SSA type can hold a heap reference.
+// Nil and unhandled types are treated as references. Interpreter tuples
+// are slices, so a Tuple always counts as a reference.
+func typesMayRef(t types.Type) bool {
+	if t == nil {
+		return true
+	}
+	switch t := t.Underlying().(type) {
+	case *types.Basic:
+		switch t.Kind() {
+		case types.String, types.UnsafePointer:
+			return true
+		}
+		return false
+	case *types.Pointer, *types.Map, *types.Chan, *types.Slice, *types.Signature, *types.Interface:
+		return true
+	case *types.Array:
+		return t.Len() != 0 && typesMayRef(t.Elem())
+	case *types.Struct:
+		for i := 0; i < t.NumFields(); i++ {
+			if typesMayRef(t.Field(i).Type()) {
+				return true
+			}
+		}
+		return false
+	case *types.Tuple:
+		return true
+	default:
+		return true
+	}
+}
+
+// hasRefs reports whether typ transitively contains references.
+func hasRefs(typ reflect.Type) bool {
+	switch typ.Kind() {
+	case reflect.Array:
+		return typ.Len() != 0 && hasRefs(typ.Elem())
+	case reflect.Struct:
+		for i := 0; i < typ.NumField(); i++ {
+			if hasRefs(typ.Field(i).Type) {
+				return true
+			}
+		}
+	case reflect.Chan, reflect.Func, reflect.Interface, reflect.Map, reflect.Ptr,
+		reflect.Slice, reflect.String, reflect.UnsafePointer:
+		return true
+	}
+	return false
+}
+
+// regIndex3 requires a non-nil SSA operand; use regIndex for optional operands.
+func (p *compileFunction) regIndex3(v ssa.Value) (register, kind, value) {
+	instr := p.regInstr(v)
+	index := int(instr & 0xffffff)
+	return register(index), kind(instr >> 30), p.fn.stack[index]
+}
+
+func (p *compileFunction) regIndex(v ssa.Value) register {
+	if v == nil {
+		// Omitted slice bounds are never read and need no register. Keeping nil
+		// out of interface-keyed maps also avoids Go 1.26 wasm's hashing bug.
+		return -1
+	}
+	instr := p.regInstr(v)
+	return register(instr & 0xffffff)
+}
+
+func (p *compileFunction) regInstr(v ssa.Value) uint32 {
+	f := p.fn
+	if i, ok := p.index[v]; ok {
+		return i
+	}
+	var vs interface{}
+	var vk kind
+	switch v := v.(type) {
+	case *ssa.Const:
+		vs = constToValue(f.Interp, v)
+		vk = kindConst
+	case *ssa.Global:
+		vs, _ = globalToValue(f.Interp, p.functions.source.Loader, v)
+		vk = kindGlobal
+	case *ssa.Function:
+		vk = kindFunction
+		if v.Blocks != nil {
+			typ := f.Interp.preToType(v.Type())
+			pfn := p.functions.functionRecord(f.Interp, v).fn
+			vs = pfn.makeFunction(typ, nil).Interface()
+		} else {
+			ext, ok := findExternFunc(f.Interp, &p.functions.source.override, p.functions.source.Loader, v)
+			if !ok {
+				if v.Name() != "init" {
+					panic(fmt.Errorf("no code for function: %v", v))
+				}
+			} else {
+				vs = ext.Interface()
+			}
+		}
+	}
+	kind := toKind(v.Type())
+	if f.Interp.config.Mode&ExperimentalSupportGC != 0 &&
+		!f.hasGCRegs && !vk.isStatic() && isGCRegisterKind(kind) {
+		f.hasGCRegs = true
+	}
+	i := uint32(int(f.appendFrameSlot(vs)) | int(vk<<30) | int(kind<<24))
+	p.index[v] = i
+	return i
+}
+
+func memoReturnPCs(p *compileFunction) []int {
+	var pcs []int
+	for pc, instr := range p.ssaInstrs {
+		if _, ok := instr.(*ssa.Return); ok {
+			pcs = append(pcs, pc)
+		}
+	}
+	return pcs
+}
+
+// Wrap entry and Return handlers. Direct dispatch preserves these wrappers.
+func installInterpreterMemo(p *compileFunction) {
+	d := &memoDescription{Kind: interpreterMemoScalar, Returns: memoReturnPCs(p)}
+	p.fn.memoDescription = d
+	installInterpreterMemoPCs(p.fn, d.Returns)
+}
+
+func installInterpreterAccumulator(p *compileFunction, output int, state bool) {
+	d := &memoDescription{Kind: interpreterMemoAccumulator, Returns: memoReturnPCs(p), Output: output, State: state}
+	p.fn.memoDescription = d
+	installInterpreterAccumulatorPCs(p.fn, output, state, d.Returns)
+}
+
+func installInterpreterReceiver(p *compileFunction, plan *MemoReceiverPlan) {
+	runtimePlan := &memoReceiverPlan{Receiver: cloneMemoReceiverState(plan.Receiver), Functions: make(map[*function]bool, len(plan.Functions))}
+	for fn := range plan.Functions {
+		bound := p.functions.functionBinding(fn)
+		if bound == nil {
+			return
+		}
+		runtimePlan.Functions[bound] = true
+	}
+	d := &memoDescription{Kind: interpreterMemoReceiver, Returns: memoReturnPCs(p), Receiver: runtimePlan}
+	updates := make(map[ssa.Instruction]MemoReceiverUpdate, len(plan.Updates))
+	for store, update := range plan.Updates {
+		updates[store.Val.(ssa.Instruction)] = update
+	}
+	for pc, instruction := range p.ssaInstrs {
+		update, ok := updates[instruction]
+		if !ok || plan.Receiver.Additive[update.Field] {
+			continue
+		}
+		u := memoReceiverUpdate{PC: pc, Field: update.Field, Op: update.Op, HasOperand: update.Operand != nil}
+		if u.HasOperand {
+			u.Operand = p.regIndex(update.Operand)
+		}
+		d.Updates = append(d.Updates, u)
+	}
+	p.fn.memoDescription = d
+	installInterpreterReceiverPCs(p.fn, runtimePlan, d.Updates, d.Returns)
+}
+
+// InstallScalarMemo installs scalar result memoization.
+func (p *compileFunction) InstallScalarMemo() {
+	installInterpreterMemo(p)
+}
+
+// InstallReceiverMemo installs receiver-state memoization for an analyzed plan.
+// Plans with unresolved functions are skipped, leaving ordinary execution active.
+func (p *compileFunction) InstallReceiverMemo(plan *MemoReceiverPlan) {
+	installInterpreterReceiver(p, plan)
+}
+
+// InstallAccumulatorMemo installs accumulator or full-state memoization.
+func (p *compileFunction) InstallAccumulatorMemo(output int, state bool) {
+	installInterpreterAccumulator(p, output, state)
+}
+
+func applyMemoPlugin(p *compileFunction) {
+	if memoPlugin != nil {
+		memoPlugin(p, p.Fn)
+	}
+}
+
+func staticDirectAdapter(fn *ssa.Function, source *Context) (DirectCallAdapter, bool) {
+	if !directCallTypesCompatible(source, fn.Signature) {
+		return nil, false
+	}
+	return lookupDirectCallBinding(&source.override, fn.String())
+}
+
+// direct calls use host Go values. A source-backed named type belongs to the
+// interpreter's type universe, so crossing that boundary would produce two
+// reflect types with the same printed name but different identities.
+func directCallTypesCompatible(source *Context, sig *types.Signature) bool {
+	if sig.Recv() != nil && !directCallTypeCompatible(source, sig.Recv().Type()) {
+		return false
+	}
+	if !directCallTupleCompatible(source, sig.Params()) || !directCallTupleCompatible(source, sig.Results()) {
+		return false
+	}
+	return true
+}
+
+func directCallTupleCompatible(source *Context, tuple *types.Tuple) bool {
+	for i := 0; i < tuple.Len(); i++ {
+		if !directCallTypeCompatible(source, tuple.At(i).Type()) {
+			return false
+		}
+	}
+	return true
+}
+
+func directCallTypeCompatible(source *Context, typ types.Type) bool {
+	switch t := typ.(type) {
+	case *types.Named:
+		if obj := t.Obj(); obj.Pkg() != nil && source != nil && source.SourcePackage(obj.Pkg().Path()) != nil {
+			return false
+		}
+		return true
+	case *types.Pointer:
+		return directCallTypeCompatible(source, t.Elem())
+	case *types.Slice:
+		return directCallTypeCompatible(source, t.Elem())
+	case *types.Array:
+		return directCallTypeCompatible(source, t.Elem())
+	case *types.Map:
+		return directCallTypeCompatible(source, t.Key()) && directCallTypeCompatible(source, t.Elem())
+	case *types.Chan:
+		return directCallTypeCompatible(source, t.Elem())
+	case *types.Signature:
+		return directCallTypesCompatible(source, t)
+	case *types.Struct:
+		for i := 0; i < t.NumFields(); i++ {
+			if !directCallTypeCompatible(source, t.Field(i).Type()) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func findExternFunc(interp *Interp, externals *sync.Map, loader Loader, fn *ssa.Function) (ext reflect.Value, ok bool) {
+	fnName := fn.String()
+	ext, ok = findExternValue(externals, fnName)
+	if ok {
+		typ := interp.preToType(fn.Type())
+		ftyp := ext.Type()
+		if typ != ftyp && checkFuncCompatible(typ, ftyp) {
+			ext = xtype.ConvertFuncValue(xtype.TypeOfType(typ), ext)
+		}
+		return
+	}
+	if fn.Pkg != nil {
+		if recv := fn.Signature.Recv(); recv == nil {
+			if pkg, found := loader.Installed(fn.Pkg.Pkg.Path()); found {
+				ext, ok = pkg.Funcs[fn.Name()]
+			}
+		} else if typ, found := loader.LookupReflect(recv.Type()); found {
+			if m, found := reflectx.MethodByName(typ, fn.Name()); found {
+				ext, ok = m.Func, true
+			}
+		}
+	}
+	return
+}
+
+type installedHostPackages interface {
+	Installed(string) (*Package, bool)
+}
+
+func lookupHostPackage(loader installedHostPackages, path string) (hostPackageBindings, bool) {
+	pkg, ok := loader.Installed(path)
+	if !ok {
+		return hostPackageBindings{}, false
+	}
+	return hostPackageBindings{
+		NamedTypes: pkg.NamedTypes,
+		AliasTypes: pkg.AliasTypes,
+		Interfaces: pkg.Interfaces,
+		Funcs:      pkg.Funcs,
+		Vars:       pkg.Vars,
+	}, true
+}
+
+func findExternLinkFunc(externals *sync.Map, loader installedHostPackages, link *load.Linkname) (reflect.Value, bool) {
+	if ext, ok := findExternValue(externals, link.PkgPath+"."+link.Name); ok {
+		return ext, true
+	}
+	if pkg, ok := lookupHostPackage(loader, link.PkgPath); ok {
+		return pkg.linkFunction(link.Name, link.Recv, link.Method)
+	}
+	return reflect.Value{}, false
+}
+
+func findExternVar(externals *sync.Map, loader installedHostPackages, pkgPath string, name string) (ext reflect.Value, ok bool) {
+	fullName := pkgPath + "." + name
+	if ext, ok = findExternValue(externals, fullName); ok {
+		return
+	}
+	// check install pkg
+	if pkg, found := loader.Installed(pkgPath); found {
+		ext, ok = pkg.Vars[name]
+	}
+	return
 }

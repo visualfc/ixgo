@@ -1,8 +1,7 @@
 # Optional memoization
 
-`github.com/goplus/ixgo/memo` enables memoization for the default stack and bytecode dispatch backends.
-`EnableInstructionExecution` alone skips memo; when combined with
-`EnableBytecodeDispatch`, dispatch takes precedence and supports memo.
+`github.com/goplus/ixgo/memo` enables memoization for eligible functions on the
+selected Stack or Bytecode backend. Memo plugins run unless `DisableMemo` is set.
 The package is optional for applications embedding ixgo. The `ixgo` command imports
 it explicitly, so CLI runs enable memoization by default.
 
@@ -11,7 +10,10 @@ it explicitly, so CLI runs enable memoization by default.
 Add a blank import to the program that creates or runs the interpreter:
 
 ```go
-import _ "github.com/goplus/ixgo/memo"
+import (
+    _ "github.com/goplus/ixgo/backend/stack" // register the default compiler
+    _ "github.com/goplus/ixgo/memo"          // enable its optional optimizer
+)
 ```
 
 The package registers the memo plugin during `init`. Without this import, ixgo keeps
@@ -24,13 +26,12 @@ include the import.
 The plugin analyzes each function with SSA (Static Single Assignment) information
 before installing a cache. It supports these paths:
 
-- Pure scalar recursion with integer, `float32`, and `float64` values. Bytecode
-  dispatch requires at least two self-call sites to avoid cache overhead on
-  linear recursion; the default stack eligibility is unchanged.
+- Pure scalar recursion with integer, `float32`, and `float64` values.
 - Integer accumulator recursion with one isolated pointer output.
 - Recursive receiver call graphs with cached receiver fields, including helper
-  methods that track field transforms. Methods outside these graphs use the
-  selected backend without an invocation-local receiver memo cache.
+  methods that track field transforms. This receiver-graph cache is Stack-only;
+  methods outside these graphs use the selected backend without an invocation-local
+  receiver memo cache.
 - Integer additive, affine, and supported bitwise receiver transforms.
 - Floating-point receiver state caching using exact IEEE-754 bit patterns.
 - Mutual recursion when the complete call graph satisfies the safety checks.
@@ -64,14 +65,11 @@ From the repository root:
 ```sh
 go test ./memo
 GOWORK=off go test -race ./memo
-go test -race -tags instruction . ./memo
+go test -race . ./memo
 ```
 
-The stack integration tests are in `interp_memo_test.go`. Dispatch integration
-is covered by `TestBytecodeMemoPlugin`, `TestBytecodeMemoEntryLeaf`,
-`TestBytecodeMemoLinearRecursion`, and `TestDispatchMemoExecution`; use the
-`instruction` build tag to exercise dispatch. The
-SSA eligibility tests are in this package because the analysis is package-private.
+The stack integration tests are in `interp_memo_test.go`.
+The SSA eligibility tests are in this package because the analysis is package-private.
 
 ## fibish performance comparison
 
